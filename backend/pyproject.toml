@@ -11,8 +11,11 @@ dependencies = [
     "baostock>=0.9.4",
     "fastapi>=0.143.0",
     "pandas>=3.0.6",
+    "psycopg[binary]>=3.2",
     "pyarrow>=26.0.0",
     "pydantic>=2.12.0",
+    "python-dotenv>=1.2.4",
+    "sqlalchemy>=2.0,<3",
     "tushare>=1.4.29",
     "uvicorn>=0.54.0",
 ]
@@ -32,4 +35,3 @@ target-version = ["py312"]
 [tool.isort]
 profile = "black"
 line_length = 120
-

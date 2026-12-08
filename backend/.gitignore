@@ -22,3 +22,6 @@ dist/
 .env.*
 !.env.example
 *.log
+
+*_progress.jsonl
+*_summary.jsonl

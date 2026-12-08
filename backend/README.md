@@ -1,5 +1,7 @@
 # 后端
 
+> Tushare 和 BaoStock 的日线及复权因子下载均已接入摘要、入库及断点记录，按股票逐只执行。证券基础资料需先单独同步。
+
 ## 启动策略展示服务
 
 在仓库根目录执行：
@@ -13,6 +15,190 @@
 ```powershell
 uv run python main.py
 ```
+
+## MACD 策略日线下载
+
+在 `backend/` 目录执行，显式选择数据源（默认 `tushare`）：
+
+```powershell
+# Tushare：需要在 backend/.env 或环境变量中配置 TUSHARE_TOKEN
+uv run python strategies/macd/strategy.py --source tushare --start-date 2026-01-01 --end-date 2026-11-01
+
+# BaoStock：匿名登录，无需 Token
+uv run python strategies/macd/strategy.py --source baostock --start-date 2026-01-01 --end-date 2026-11-01
+
+# 忽略对应缓存并重新下载
+uv run python strategies/macd/strategy.py --source tushare --refresh
+```
+
+Python 调用：`MACDStrategy("600519.SH", "2026-01-01", "2026-11-01", source="baostock").load_df_data()`；强制刷新用 `load_df_data(refresh=True)`。`--code` 可指定股票代码，沪深两市均使用 `600519.SH`、`000001.SZ` 的格式；BaoStock 请求时自动转换为 `sh.600519`、`sz.000001`，不支持北交所。
+
+CSV 始终保存到 `strategy.py` 所在目录，文件名为 `<股票代码>_<数据源>_<开始日期YYYYMMDD>_<结束日期YYYYMMDD>_daily.csv`，例如 `600519.SH_baostock_20260101_20261101_daily.csv`。数据源、日期范围不同会生成不同文件；同一范围已有缓存时直接读取，获取范围内后续更新的数据需传 `--refresh`。旧的 `<股票代码>_daily.csv` 保留但不再读取，避免只有 2025 年的旧缓存导致请求 2026 年时仍返回旧数据。
+
+日期参数接受 `YYYY-MM-DD` 或 `YYYYMMDD`，请求 Tushare 时统一为 `YYYYMMDD`，请求 BaoStock 时统一为 `YYYY-MM-DD`。两者均下载未复权日线，CSV 保留接口返回的原始字段、数值和顺序，不转换字段或单位。BaoStock 返回 `date`、`code`、`volume` 等原始字段，Tushare 返回 `trade_date`、`ts_code`、`vol` 等字段；使用 MACD 时按各数据源的字段处理。之前生成的 BaoStock 缓存经过转换，需加 `--refresh` 重新下载原始数据。
+
+运行结束会输出实际数据起止日期、条数和文件位置。接口错误直接报错，空结果不保存为 CSV，刷新失败保留原缓存。Token 自动从 `backend/.env` 读取，已有环境变量优先。若强制刷新后仍缺 2026 年数据，需依据接口返回检查 Tushare 账号权限和服务端数据范围。
+
+相关测试与格式检查：
+
+```powershell
+uv run --group dev pytest strategies/macd/test_download.py
+uv run --group dev isort --check-only strategies/macd/strategy.py strategies/macd/test_download.py
+uv run --group dev black --check strategies/macd/strategy.py strategies/macd/test_download.py
+```
+
+## 证券基础资料入库
+
+`scripts/tushare/stock_data.py` 的 `_save_stock_basic()` 分页获取上市（L）、退市（D）和暂停上市（P）股票，合并后写入 PostgreSQL，返回 DataFrame，不再生成 CSV。
+
+Tushare 的 `_save_stock_daily(refresh=False)` 从 `public.tushare_stock_basic` 读取全部股票，不按上市状态或上市、退市日期过滤，也不重新同步基础资料。按读取顺序去重后逐股调用 `daily` 接口，每页最多请求 5000 条并按 `offset` 继续翻页，每次请求前等待 1 秒。沿用基础资料采集的 Token 和服务地址配置。日期由摘要确定，首次下载从 `2015-01-01` 到昨天（T-1，自然日），请求接口时转换为 `YYYYMMDD`；`--refresh` 使用实例指定日期。正常空结果也记录成功进度；单只股票失败或手动中断时停止并抛出异常，下次从断点继续。与 BaoStock 一样，方法正常完成时无返回值，跳过下载时返回摘要判断结果。
+
+日线写入 `public.tushare_stock_daily`，以 `ts_code + trade_date` 为联合主键，每只股票的待下载区间独立事务；已有记录有变化才更新，相同内容跳过。模型 `TushareStockDaily` 位于 `postgre/models.py`，保存逻辑与 BaoStock 日线统一位于 `postgre/stock_daily.py`。原始字段以 TEXT 保存，成交量 `vol` 单位为手，成交额 `amount` 单位为千元；`pre_close` 保留 Tushare 的除权昨收价口径。首次使用时在 `backend/` 目录先同步基础资料，再下载日线：
+
+```powershell
+uv run python -c "from scripts.tushare.stock_data import StockData; StockData()._save_stock_basic()"
+uv run python -m scripts.tushare.stock_data --start-date 2015-01-01 --refresh
+```
+
+`scripts/baostock/stock_data.py` 的 `_save_stock_basic()` 获取接口返回的全部证券基础资料，不按 `type` 过滤，写入 PostgreSQL，无返回值。
+
+同一类的 `_save_stock_daily(refresh=False)` 从 PostgreSQL 的 `public.baostock_stock_basic` 表读取证券基础资料，仅筛选 `type="1"` 的股票，不按 `ipoDate` 或 `outDate` 过滤，按读取顺序去重后逐股下载未复权日 K 线并写入 PostgreSQL。整个任务共用一次登录会话，每次查询前 `sleep(1)`，调用 `query_history_k_data_plus(..., frequency="d", adjustflag="3")`。基础资料仍保留全部证券，日线仅查询股票。日线下载不会再次请求或写入基础资料；基础资料表不存在或为空时，提示先同步基础资料，新增证券也需要单独同步。正常空结果跳过入库但推进断点；失败或手动中断时停止并抛出异常，下次从摘要断点恢复。方法完成时不返回逐股汇总，也不再生成行情或汇总 CSV。以 `backend/` 为运行目录，首次使用时先同步基础资料，再下载日线：
+
+```powershell
+uv run python -c "from scripts.baostock.stock_data import StockData; StockData()._save_stock_basic()"
+uv run python -m scripts.baostock.stock_data --start-date 2026-01-01 --end-date 2026-11-01 --refresh
+```
+
+两种数据源均默认执行日线下载（`--data-type daily`）。普通下载的日期范围由摘要确定；传入 `--refresh` 后，使用 `--start-date` 和 `--end-date` 指定的日期，默认 `2015-01-01` 到昨天（T-1，自然日）。直接创建 `StockData()` 时使用相同默认日期范围。
+
+日 K 线模型为 `postgre/models.py` 中的 `BaostockStockDaily`，存储逻辑位于 `postgre/stock_daily.py`。开始下载前创建 `public.baostock_stock_daily` 表，以 `code` 和 `date` 为联合主键，重复下载时更新对应记录。字段使用 TEXT 保存 BaoStock 原始字符串，仅接受未复权数据（`adjustflag=3`）。每只证券独立事务，写入失败时回滚该证券并停止任务。复用下述 `DATABASE_URL` 配置；已有 CSV 保留，需重新调用下载方法才会写入数据库。若只需基础资料，可调用 `StockData()._save_stock_basic()`。
+
+`stock_basic.py`、`stock_daily.py` 和 `stock_adj_factor.py` 均在模块级使用 `_MODELS` 映射，通过 `source="baostock"` 或 `source="tushare"` 选择模型。日线统一调用 `create_stock_daily_table(source)` 和 `save_stock_daily(data, source, *, code=None)`，复权因子使用对应的 `create_stock_adj_factor_table(source)` 和 `save_stock_adj_factor(data, source, *, code=None)`，不再按数据源拆分函数名。
+
+日线和复权因子分别在自己的保存函数内完成参数转换和事务写入，当前采集流程逐股串行执行。
+
+日线保存由 SQLAlchemy 生成带参数占位符的插入/更新 SQL，通过 `exec_driver_sql()` 批量执行，数据与 SQL 分开传递，以绕过 `compiler.construct_params` 中曾出现 `unknown opcode` 的参数构造路径。此调整保留原有事务、主键和冲突更新规则；已经启动的进程需在下次启动时才会加载修改。
+
+日线入库参数由 `itertuples()` 配合普通 Python 循环生成，缺失值转为 SQL NULL，其余值转为字符串，保持代码前导零和数据源原始单位。此处不再使用 `DataFrame.to_dict()` 或 Pandas 字符串类型转换，规避已在 Python 3.12 和 3.13 崩溃日志中反复出现的 `to_dict` 执行路径。此为针对现有崩溃路径的规避措施，需通过实际长时间采集确认稳定性。
+
+BaoStock 的 `_read_result()` 在创建 DataFrame 时为字段名索引及数据列显式设置 `dtype=object`，保留原始 Python 字符串和空字符串。当前 Pandas 默认会将字符串列推断为 Arrow 字符串数组，`itertuples()` 仍会遍历 Arrow 数组；后续崩溃日志已指向该遍历路径，因此需要从数据创建处避开 Arrow 存储，仅替换 `to_dict()` 不足以避开它。此设置用于 BaoStock 返回结果，不更改进程全局 Pandas 配置或已有数据库数据，也不能单凭堆栈认定底层内存损坏的具体原因。
+
+### 日线和复权因子的摘要读取
+
+`scripts/base.py` 定义 `BaseStockData`，BaoStock 和 Tushare 的 `StockData` 均继承它，通过子类的 `source` 指定数据源。基类统一处理日期初始化、记录路径、JSONL 读写、摘要判断和成功进度写入；子类保留各自的 API 请求及下载流程。
+
+基类的 `_get_data_covered_summary(data_type, refresh=False)` 统一判断同步方式。`data_type` 支持 `adj_factor/daily`，`source` 由实例确定。`refresh=True` 时不读取已有摘要，使用实例日期范围并重置股票断点，返回 `action="refresh"`；否则读取 `scripts/<source>/<data_type>_summary.jsonl` 的最后一条完整摘要对象。返回 `action` 和本次任务的 `summary`，由下载入口执行：
+
+- 无摘要：`action="history"`，从 `2015-01-01` 补齐到昨天（T-1，自然日），股票记录数和索引从 0 开始。
+- 状态不是 `completed`：`action="resume"`，沿用原日期范围、记录数和股票断点，将本次任务状态设为 `resume`。
+- 状态为 `completed` 且昨天晚于 `end_date`：`action="incremental"`，从原截止日期的下一天补齐到昨天（T-1，自然日），重新从第一只股票开始，将本次任务状态设为 `incremental`。
+- 状态为 `completed` 且截止日期已到昨天（T-1，自然日）或更晚：`action="skip"`。
+
+优先完成未完成任务，完成后再次调用才判断新增日期。
+
+`summary` 公共字段为 `start_date/end_date/status/recorded_count/next_index/last_code/record_date`。`recorded_count` 表示已成功记录的股票个数；`status` 使用 `syncing/resume/incremental/completed/failed`；`next_index` 从 0 开始；`last_code` 是连续成功记录的最后一只股票，没有则为 `null`。写入记录时更新 `record_date`。两种数据源均不生成或校验股票列表指纹。
+
+在 `backend/` 目录调用：
+
+```powershell
+uv run python -c "from scripts.baostock.stock_data import StockData; print(StockData()._get_data_covered_summary('adj_factor'))"
+uv run python -c "from scripts.tushare.stock_data import StockData; print(StockData()._get_data_covered_summary('daily'))"
+```
+
+文件不存在或没有完整记录时，按空摘要 `{}` 进入首次历史补齐分支；没有换行的末条记录不参与读取且不修改文件，其他损坏的 JSON 行会明确报错。
+
+`<data_type>_progress.jsonl` 每行只记录 `code/start_date/end_date/record_date`，不记录 `rows`。摘要判断方法只读取摘要；Tushare 和 BaoStock 的日线、复权因子下载入口负责请求、入库、写入成功记录和推进摘要。两类数据分别使用 `daily_summary.jsonl/daily_progress.jsonl` 和 `adj_factor_summary.jsonl/adj_factor_progress.jsonl`，互不影响。日线沿用下述复权因子的状态处理与断点规则：首次下载和强制刷新初始状态为 `syncing`，断点续传为 `resume`，增量同步为 `incremental`；成功改为 `completed`，异常或手动中断在 `except` 中改为 `failed` 并重新抛出，`finally` 统一落盘；循环中只更新内存摘要。
+
+日线命令示例（在 `backend/` 目录执行，基础资料需预先同步）：
+
+```powershell
+# 根据各自摘要进行历史补齐、断点恢复或增量下载
+uv run python -m scripts.tushare.stock_data --data-type daily
+uv run python -m scripts.baostock.stock_data --data-type daily
+
+# 忽略摘要，重拉指定日期范围
+uv run python -m scripts.tushare.stock_data --data-type daily --start-date 2026-01-01 --end-date 2026-11-01 --refresh
+uv run python -m scripts.baostock.stock_data --data-type daily --start-date 2026-01-01 --end-date 2026-11-01 --refresh
+
+# 下载流程格式检查
+uv run --group dev isort --check-only scripts/baostock/stock_data.py scripts/tushare/stock_data.py
+uv run --group dev black --check scripts/baostock/stock_data.py scripts/tushare/stock_data.py
+```
+
+Tushare 逐股下载会立即输出获取数据、入库的开始和完成标记；可捕获的异常会输出当前股票、阶段及异常堆栈，然后保存失败摘要并重新抛出。如果进程无堆栈直接退出，可在 PowerShell 中使用以下命令同时保存输出并启用 Python 致命错误诊断：
+
+```powershell
+uv run python -X faulthandler -u -m scripts.tushare.stock_data --data-type daily *> tushare_download.log
+$LASTEXITCODE
+```
+
+日志位于当前目录的 `tushare_download.log`。最后的开始/完成标记用于区分数据获取和入库阶段；`faulthandler` 可记录部分底层崩溃的 Python 堆栈，但进程被强制终止时仍可能无法输出堆栈或保存摘要。
+
+### 复权因子入库
+
+Tushare 提供 `StockData(start_date, end_date).get_stock_adj_factor(ts_code)`，调用 `adj_factor` API 获取单只股票的复权因子，返回原始字段 `ts_code/trade_date/adj_factor` 的 DataFrame。日期来自实例，默认 `2015-01-01` 到昨天（T-1，自然日），请求时转为 `YYYYMMDD`。复用现有 Token 和服务地址，每次请求前等待 1 秒，每页最多 5000 条，通过 `offset` 继续分页；正常空结果返回带字段的空 DataFrame，接口异常直接抛出。此方法本身只获取数据。
+
+在 `backend/` 目录调用（需配置 `TUSHARE_TOKEN`）：
+
+```powershell
+uv run python -c "from scripts.tushare.stock_data import StockData; print(StockData('2026-01-01', '2026-12-04').get_stock_adj_factor('600519.SH'))"
+```
+
+Tushare 的 `_save_stock_adj_factor(refresh=False)` 根据摘要判断结果执行下载。从 `tushare_stock_basic` 读取全部股票，按读取顺序去重后逐只执行。每只股票全部分页成功并提交数据库后，先追加 `adj_factor_progress.jsonl`，再更新内存摘要的记录数、下一索引和最后代码；正常空结果也记录为成功查询。启动时按同步方式写入一次 `syncing`、`resume` 或 `incremental` 摘要，结束时在 `finally` 中统一写入 `completed` 或 `failed` 摘要，不再逐股写入摘要。两个文件每次写入都同步到磁盘，追加前清理崩溃残留的未完成末行。
+
+BaoStock 的 `_download_stock_data("adj_factor", refresh=False)` 使用基类的 `_get_data_covered_summary()` 判断下载范围和断点。从 `baostock_stock_basic` 筛选 `type="1"` 的股票，不按上市状态或上市、退市日期过滤，按读取顺序去重，不额外排序或计算股票列表指纹，逐只调用 `query_adjust_factor`。整个下载任务共用一次登录会话，每次请求前等待 1 秒；保留接口原始字段及 `YYYY-MM-DD` 日期，写入 `baostock_stock_adj_factor`。成功入库后记录进度并更新内存摘要，正常空结果同样推进断点；与 Tushare 一样仅在启动和 `finally` 中写入摘要，失败或手动中断时标记 `failed` 并停止。历史补齐、断点恢复、增量同步和 `--refresh` 语义与 Tushare 相同，记录文件位于 `scripts/baostock/`。
+
+失败或手动中断时摘要标为 `failed` 并抛出异常，停止后续股票；未提交的股票下次从原索引重试。进程直接崩溃可能保留 `syncing`、`resume` 或 `incremental`，重启仍会恢复。两种数据源均直接从摘要的 `next_index` 恢复，不读取成功进度文件或校验列表变化；已入库但摘要尚未更新的股票会重新请求并幂等写入。未完成任务期间应保持基础资料列表不变，列表变化时使用 `--refresh` 重拉指定范围。
+
+普通历史、断点、增量下载的日期以摘要判断结果为准；`--refresh` 则使用实例或命令行给出的日期范围，从第一只股票重新下载。未完成旧任务优先恢复，完成后再次执行命令才补新增日期。存储入口为 `postgre/stock_adj_factor.py`，启动下载前创建因子表，按主键更新，内容相同则跳过更新。
+
+| 数据源 | 接口 | PostgreSQL 表 | 主键及原始字段 |
+| --- | --- | --- | --- |
+| Tushare | `adj_factor` | `public.tushare_stock_adj_factor` | 主键 `ts_code + trade_date`；字段 `adj_factor`，日期 `YYYYMMDD` |
+| BaoStock | `query_adjust_factor` | `public.baostock_stock_adj_factor` | 主键 `code + dividOperateDate`；字段 `foreAdjustFactor/backAdjustFactor/adjustFactor`，日期 `YYYY-MM-DD` |
+
+Tushare 返回逐交易日的复权因子；BaoStock 返回除权除息事件的因子，不展开为每日因子。这里只保留原始因子，不计算复权价格。
+
+在 `backend/` 目录执行，需先同步对应数据源的基础资料：
+
+```powershell
+# Tushare 复权因子：根据摘要进行历史补齐、断点恢复或增量同步
+uv run python -m scripts.tushare.stock_data --data-type adj_factor
+
+# 强制重拉指定范围的因子
+uv run python -m scripts.tushare.stock_data --data-type adj_factor --start-date 2026-01-01 --end-date 2026-11-01 --refresh
+
+# BaoStock 复权因子：根据摘要进行历史补齐、断点恢复或增量同步，无需 Token
+uv run python -m scripts.baostock.stock_data --data-type adj_factor
+
+# BaoStock 强制重拉指定范围的因子
+uv run python -m scripts.baostock.stock_data --data-type adj_factor --start-date 2026-01-01 --end-date 2026-11-01 --refresh
+```
+
+PostgreSQL 服务位于 `postgre/`：`models.py` 使用 SQLAlchemy 定义 `BaostockStockBasic` 和 `TushareStockBasic`；`connection.py` 统一加载数据库配置，创建并复用使用 psycopg 驱动的 SQLAlchemy Engine；`stock_basic.py` 的 `save_stock_basic(data, source="tushare")` 按 Model 建表和插入或更新。采集脚本只获取数据并调用存储服务。
+
+在 `backend/.env` 或环境变量中配置以下内容，已有环境变量优先：
+
+```dotenv
+TUSHARE_TOKEN=你的Token
+DATABASE_URL=postgresql://用户名:密码@localhost:5432/数据库名
+```
+
+数据库需提前创建，连接用户需有 `public` schema 的建表及表读写权限；连接串中的特殊字符需要 URL 编码。以 `backend/` 为运行目录，统一通过模块方式启动：
+
+```powershell
+uv sync
+# Tushare：单独同步基础资料
+uv run python -c "from scripts.tushare.stock_data import StockData; StockData()._save_stock_basic()"
+# Tushare：从数据库读取股票列表并下载日线
+uv run python -m scripts.tushare.stock_data
+# BaoStock：单独同步基础资料
+uv run python -c "from scripts.baostock.stock_data import StockData; StockData()._save_stock_basic()"
+# BaoStock：从数据库筛选 type=1 的股票并下载日线
+uv run python -m scripts.baostock.stock_data
+```
+
+首次写入自动创建表：Tushare 使用 `public.tushare_stock_basic`，以 `ts_code` 为主键；BaoStock 使用 `public.baostock_stock_basic`，以 `code` 为主键。Model 显式定义当前采集的原始字段，字段类型为 TEXT，与已有表兼容，保留股票代码前导零及原始日期字符串，缺失值写入 SQL NULL。本次输入按证券代码去重并保留最后一条；重复运行时插入新记录，仅在字段发生变化时更新已有记录，完全相同的记录跳过更新；未返回的历史记录保留。建表和写入处于同一事务，失败时整体回滚。增加或修改字段时，需同步修改 Model，并迁移已有表，自动建表不会修改已有表结构。BaoStock 无需配置 Tushare Token。
 
 ## 数据同步
 
